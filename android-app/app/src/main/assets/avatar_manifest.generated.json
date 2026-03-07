@@ -1,0 +1,57 @@
+{
+  "style": "cartoon_creature",
+  "tier": "tier2_head_torso",
+  "generated_at": 1772885665,
+  "assets": {
+    "idle": {
+      "canonical": "avatar_idle_loop.json",
+      "source": "avatar_idle_seed_template_base.json",
+      "provider": "seed_template_base",
+      "score": 1.0
+    },
+    "listening": {
+      "canonical": "avatar_listening_loop.json",
+      "source": "avatar_listening_seed_template_base.json",
+      "provider": "seed_template_base",
+      "score": 1.0
+    },
+    "processing": {
+      "canonical": "avatar_processing_loop.json",
+      "source": "avatar_processing_seed_template_base.json",
+      "provider": "seed_template_base",
+      "score": 1.0
+    },
+    "speaking": {
+      "canonical": "avatar_speaking_loop.json",
+      "source": "avatar_speaking_seed_template_base.json",
+      "provider": "seed_template_base",
+      "score": 1.0
+    },
+    "error": {
+      "canonical": "avatar_error_once.json",
+      "source": "avatar_error_seed_template_base.json",
+      "provider": "seed_template_base",
+      "score": 1.0
+    },
+    "flair": {
+      "canonical": "avatar_flair_once.json",
+      "source": "avatar_flair_seed_template_base.json",
+      "provider": "seed_template_base",
+      "score": 1.0
+    }
+  },
+  "continuity": [
+    {
+      "pair": "idle:listening",
+      "score": 1.0
+    },
+    {
+      "pair": "processing:speaking",
+      "score": 1.0
+    },
+    {
+      "pair": "error:idle",
+      "score": 1.0
+    }
+  ]
+}

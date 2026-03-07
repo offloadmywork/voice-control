@@ -1,0 +1,2038 @@
+#!/usr/bin/env python3
+"""Avatar asset generation pipeline.
+
+Usage:
+  ./tools/avatar_pipeline generate
+  ./tools/avatar_pipeline generate --stage-only --no-build
+  ./tools/avatar_pipeline promote
+  ./tools/avatar_pipeline validate
+  ./tools/avatar_pipeline preview
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import dataclasses
+import hashlib
+import json
+import math
+import os
+import pathlib
+import random
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import zlib
+from typing import Dict, List, Optional, Protocol, Tuple
+
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+DEFAULT_CONFIG_PATH = ROOT / "tools" / "avatar_pipeline.yaml"
+OUT_DIR = ROOT / "tools" / "avatar_pipeline_out"
+ASSET_DIR = ROOT / "android-app" / "app" / "src" / "main" / "assets"
+MANIFEST_PATH = ASSET_DIR / "avatar_manifest.generated.json"
+PREVIEW_DIR = OUT_DIR / "previews"
+REPORT_PATH = OUT_DIR / "report.json"
+BASE_SOURCE_PATH = ASSET_DIR / "avatar_source_base.json"
+ANATOMY_MAP_PATH = ROOT / "tools" / "avatar_anatomy_map.json"
+MOTION_REPORT_PATH = OUT_DIR / "avatar_motion_report.json"
+STAGING_DIR = OUT_DIR / "staging_assets"
+STAGING_MANIFEST_PATH = STAGING_DIR / "avatar_manifest.staged.json"
+REVIEW_HTML_PATH = OUT_DIR / "state_review.html"
+PARTS_MANIFEST_NAME = "avatar_parts_manifest.json"
+LAYERS_MANIFEST_NAME = "avatar_layers_manifest.json"
+
+
+@dataclasses.dataclass
+class StyleSpec:
+    width: int
+    height: int
+    fps: int
+    tier: str
+    style_name: str
+    palette: Dict[str, str]
+    durations_ms: Dict[str, int]
+
+
+@dataclasses.dataclass
+class LottieJsonCandidate:
+    state: str
+    provider: str
+    payload: dict
+    raw_bytes: bytes
+    score: float = 0.0
+    issues: List[str] = dataclasses.field(default_factory=list)
+
+
+class AvatarAssetProvider(Protocol):
+    name: str
+
+    def generate(self, state: str, prompt: str, style_spec: StyleSpec) -> Optional[LottieJsonCandidate]:
+        ...
+
+
+class PipelineError(Exception):
+    pass
+
+
+def parse_simple_yaml(path: pathlib.Path) -> dict:
+    """Minimal YAML parser for this config shape (dict/list/scalars)."""
+
+    if not path.exists():
+        raise PipelineError(f"Missing config file: {path}")
+
+    lines = path.read_text(encoding="utf-8").splitlines()
+    root: dict = {}
+    stack: List[Tuple[int, object, Optional[str]]] = [(-1, root, None)]
+
+    def cast_value(raw: str):
+        raw = raw.strip()
+        if raw in ("true", "True"):
+            return True
+        if raw in ("false", "False"):
+            return False
+        if raw.isdigit():
+            return int(raw)
+        if raw.startswith("[") and raw.endswith("]"):
+            inner = raw[1:-1].strip()
+            if not inner:
+                return []
+            return [part.strip().strip('"').strip("'") for part in inner.split(",")]
+        if (raw.startswith('"') and raw.endswith('"')) or (raw.startswith("'") and raw.endswith("'")):
+            return raw[1:-1]
+        return raw
+
+    for lineno, original in enumerate(lines, 1):
+        line = original.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+
+        indent = len(line) - len(line.lstrip(" "))
+        content = line.strip()
+
+        while stack and indent <= stack[-1][0]:
+            stack.pop()
+        if not stack:
+            raise PipelineError(f"Invalid indentation at line {lineno}")
+
+        parent = stack[-1][1]
+
+        if content.startswith("- "):
+            if not isinstance(parent, list):
+                key = stack[-1][2]
+                raise PipelineError(f"Line {lineno}: list item under non-list key {key}")
+            item_content = content[2:].strip()
+            if ":" in item_content:
+                key, value = [x.strip() for x in item_content.split(":", 1)]
+                item = {key: cast_value(value)}
+                parent.append(item)
+                stack.append((indent, item, key))
+            else:
+                parent.append(cast_value(item_content))
+            continue
+
+        if ":" not in content:
+            raise PipelineError(f"Line {lineno}: expected key:value")
+
+        key, value = [x.strip() for x in content.split(":", 1)]
+
+        if value == "":
+            next_container: object
+            next_container = {}
+            for future in lines[lineno:]:
+                f = future.split("#", 1)[0].rstrip()
+                if not f.strip():
+                    continue
+                f_indent = len(f) - len(f.lstrip(" "))
+                if f_indent <= indent:
+                    break
+                next_container = [] if f.strip().startswith("- ") else {}
+                break
+            if isinstance(parent, dict):
+                parent[key] = next_container
+            else:
+                raise PipelineError(f"Line {lineno}: invalid parent type for key {key}")
+            stack.append((indent, next_container, key))
+        else:
+            if isinstance(parent, dict):
+                parent[key] = cast_value(value)
+            else:
+                raise PipelineError(f"Line {lineno}: key-value under list is not supported here")
+
+    return root
+
+
+def load_style_spec(config: dict) -> StyleSpec:
+    style = config["style"]
+    return StyleSpec(
+        width=int(style["width"]),
+        height=int(style["height"]),
+        fps=int(style["fps"]),
+        tier=str(style["tier"]),
+        style_name=str(style["name"]),
+        palette=dict(style["palette"]),
+        durations_ms={k: int(v) for k, v in style["durations_ms"].items()},
+    )
+
+
+def _http_json(url: str, body: dict, token: Optional[str]) -> Optional[dict]:
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            payload = resp.read().decode("utf-8")
+            return json.loads(payload)
+    except (urllib.error.HTTPError, urllib.error.URLError, json.JSONDecodeError):
+        return None
+
+
+class LottieFilesProvider:
+    name = "lottiefiles"
+
+    def __init__(self, endpoint: Optional[str], token: Optional[str]):
+        self.endpoint = endpoint
+        self.token = token
+
+    def generate(self, state: str, prompt: str, style_spec: StyleSpec) -> Optional[LottieJsonCandidate]:
+        if not self.endpoint:
+            return None
+        response = _http_json(
+            self.endpoint,
+            {
+                "state": state,
+                "prompt": prompt,
+                "style": dataclasses.asdict(style_spec),
+                "format": "lottie-json",
+            },
+            self.token,
+        )
+        if not response or "lottie_json" not in response:
+            return None
+        payload = response["lottie_json"]
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        return LottieJsonCandidate(state=state, provider=self.name, payload=payload, raw_bytes=raw)
+
+
+class CreattieProvider:
+    name = "creattie"
+
+    def __init__(self, endpoint: Optional[str], token: Optional[str]):
+        self.endpoint = endpoint
+        self.token = token
+
+    def generate(self, state: str, prompt: str, style_spec: StyleSpec) -> Optional[LottieJsonCandidate]:
+        if not self.endpoint:
+            return None
+        response = _http_json(
+            self.endpoint,
+            {
+                "task": "generate-lottie",
+                "state": state,
+                "prompt": prompt,
+                "constraints": dataclasses.asdict(style_spec),
+            },
+            self.token,
+        )
+        if not response or "asset" not in response:
+            return None
+        payload = response["asset"]
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        return LottieJsonCandidate(state=state, provider=self.name, payload=payload, raw_bytes=raw)
+
+
+class ModelBasedFutureProvider:
+    name = "model_based_future"
+
+    def generate(self, state: str, prompt: str, style_spec: StyleSpec) -> Optional[LottieJsonCandidate]:
+        return None
+
+
+class SeedTemplateProvider:
+    name = "seed_template"
+
+    def generate(self, state: str, prompt: str, style_spec: StyleSpec) -> Optional[LottieJsonCandidate]:
+        random.seed(hashlib.md5(f"{state}:{prompt}".encode("utf-8")).hexdigest())
+        duration = max(800, style_spec.durations_ms.get(state, 1600))
+        op = int((duration / 1000.0) * style_spec.fps)
+        palette = style_spec.palette
+
+        if BASE_SOURCE_PATH.exists():
+            try:
+                base_payload = json.loads(BASE_SOURCE_PATH.read_text(encoding="utf-8"))
+                payload = adapt_base_character(
+                    base_payload=base_payload,
+                    state=state,
+                    width=style_spec.width,
+                    height=style_spec.height,
+                    fps=style_spec.fps,
+                    op=op,
+                )
+                raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                return LottieJsonCandidate(state=state, provider="seed_template_base", payload=payload, raw_bytes=raw)
+            except Exception:
+                pass
+
+        base_color = palette.get(
+            {
+                "idle": "primary",
+                "listening": "listening",
+                "processing": "processing",
+                "speaking": "speaking",
+                "error": "error",
+                "flair": "flair",
+            }.get(state, "primary"),
+            "#3394F2",
+        )
+
+        payload = creature_lottie(
+            width=style_spec.width,
+            height=style_spec.height,
+            fps=style_spec.fps,
+            op=op,
+            state=state,
+            color_hex=base_color,
+            accent_hex=palette.get("accent", "#FFFFFF"),
+        )
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        return LottieJsonCandidate(state=state, provider=self.name, payload=payload, raw_bytes=raw)
+
+
+def hex_to_rgba_arr(color_hex: str) -> List[float]:
+    h = color_hex.lstrip("#")
+    if len(h) != 6:
+        h = "3394F2"
+    r = int(h[0:2], 16) / 255.0
+    g = int(h[2:4], 16) / 255.0
+    b = int(h[4:6], 16) / 255.0
+    return [r, g, b, 1.0]
+
+
+def _kf(t: int, values: List[float]) -> dict:
+    return {"t": t, "s": values}
+
+
+def _get_first_numeric(value, default):
+    if isinstance(value, dict):
+        k = value.get("k")
+        if value.get("a") == 0:
+            if isinstance(k, list) and k:
+                return k
+            if isinstance(k, (int, float)):
+                return [k]
+        elif value.get("a") == 1 and isinstance(k, list) and k:
+            first = k[0].get("s") if isinstance(k[0], dict) else None
+            if isinstance(first, list) and first:
+                return first
+            if isinstance(first, (int, float)):
+                return [first]
+    return default
+
+
+def _set_animated(ks: dict, key: str, seq: List[List[float]]) -> None:
+    ks[key] = {"a": 1, "k": [{"t": int(frame[0]), "s": frame[1:]} for frame in seq]}
+
+
+def _lerp(a: float, b: float, t: float) -> float:
+    return a + (b - a) * t
+
+
+def _fit_values(values: List[float], n: int) -> List[float]:
+    if not values:
+        return [0.0] * max(1, n)
+    if n <= 1:
+        return [float(values[0])]
+    if len(values) == n:
+        return [float(v) for v in values]
+    out: List[float] = []
+    max_src = len(values) - 1
+    for i in range(n):
+        pos = (i * max_src) / (n - 1)
+        lo = int(math.floor(pos))
+        hi = min(max_src, lo + 1)
+        mix = pos - lo
+        out.append(_lerp(float(values[lo]), float(values[hi]), mix))
+    return out
+
+
+def _safe_int_list(value) -> List[int]:
+    if not isinstance(value, list):
+        return []
+    out: List[int] = []
+    for item in value:
+        try:
+            out.append(int(item))
+        except Exception:
+            continue
+    return out
+
+
+def _classify_label(label: str) -> str:
+    n = label.strip().lower()
+    if not n:
+        return "other"
+    if any(k in n for k in ("environment", "chair", "table", "hand rest", "armrest", "koltuk", "fiskos")):
+        return "environment"
+    if re.search(r"\barm\b|\bshoulder\b", n):
+        return "arm"
+    if re.search(r"\bmouth\b", n):
+        return "mouth"
+    if re.search(r"\bpupil\b", n):
+        return "pupil"
+    if re.search(r"\beyelid\b", n):
+        return "eyelid"
+    if re.search(r"\beyebrow\b", n):
+        return "eyebrow"
+    if re.search(r"\beye\b", n):
+        return "eye"
+    if re.search(r"\bcheek\b|cheeks", n):
+        return "cheek"
+    if re.search(r"\bhair\b", n):
+        return "hair"
+    if re.search(r"\bface\b", n):
+        return "face"
+    if re.search(r"\btorso\b|\bbody\b", n):
+        return "torso"
+    if re.search(r"\bhighlight\b", n):
+        return "highlight"
+    return "other"
+
+
+def _load_anatomy_data() -> Tuple[set, Dict[str, List[int]], Dict[int, str]]:
+    drop_ids: set = set()
+    groups: Dict[str, List[int]] = {}
+    labels_by_id: Dict[int, str] = {}
+    if not ANATOMY_MAP_PATH.exists():
+        return drop_ids, groups, labels_by_id
+    try:
+        payload = json.loads(ANATOMY_MAP_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return drop_ids, groups, labels_by_id
+
+    for idx in _safe_int_list(payload.get("drop_layer_ids", [])):
+        drop_ids.add(idx)
+
+    raw_groups = payload.get("part_groups", {})
+    if isinstance(raw_groups, dict):
+        for key, ids in raw_groups.items():
+            key_str = str(key).strip().lower()
+            groups.setdefault(key_str, [])
+            groups[key_str].extend(_safe_int_list(ids))
+
+    raw_labels = payload.get("labels_by_layer_id", {})
+    if isinstance(raw_labels, dict):
+        for k, v in raw_labels.items():
+            try:
+                idx = int(k)
+            except Exception:
+                continue
+            label = str(v)
+            labels_by_id[idx] = label
+            grp = _classify_label(label)
+            groups.setdefault(grp, [])
+            groups[grp].append(idx)
+            if grp == "environment":
+                drop_ids.add(idx)
+
+    normalized = {}
+    for key, ids in groups.items():
+        normalized[key] = sorted(set(_safe_int_list(ids)))
+    return drop_ids, normalized, labels_by_id
+
+
+def _prop_component_values(prop, component: int) -> List[float]:
+    vals: List[float] = []
+    if isinstance(prop, dict):
+        if prop.get("a") == 0:
+            k = prop.get("k")
+            if isinstance(k, list) and len(k) > component and isinstance(k[component], (int, float)):
+                vals.append(float(k[component]))
+            elif isinstance(k, (int, float)) and component == 0:
+                vals.append(float(k))
+        elif prop.get("a") == 1 and isinstance(prop.get("k"), list):
+            for key in prop["k"]:
+                if isinstance(key, dict):
+                    s = key.get("s")
+                    if isinstance(s, list) and len(s) > component and isinstance(s[component], (int, float)):
+                        vals.append(float(s[component]))
+                    elif isinstance(s, (int, float)) and component == 0:
+                        vals.append(float(s))
+    return vals
+
+
+def _amplitude(values: List[float]) -> float:
+    if not values:
+        return 0.0
+    return max(values) - min(values)
+
+
+def build_motion_report(base_payload: dict) -> dict:
+    drop_ids, groups, labels = _load_anatomy_data()
+    layers = base_payload.get("layers", [])
+    by_ind = {int(l.get("ind")): l for l in layers if isinstance(l, dict) and isinstance(l.get("ind"), int)}
+    report_layers = []
+    for idx, layer in sorted(by_ind.items()):
+        if idx in drop_ids:
+            continue
+        ks = layer.get("ks", {})
+        if not isinstance(ks, dict):
+            continue
+        px = _amplitude(_prop_component_values(ks.get("p"), 0))
+        py = _amplitude(_prop_component_values(ks.get("p"), 1))
+        sx = _amplitude(_prop_component_values(ks.get("s"), 0))
+        sy = _amplitude(_prop_component_values(ks.get("s"), 1))
+        rr = _amplitude(_prop_component_values(ks.get("r"), 0))
+        oo = _amplitude(_prop_component_values(ks.get("o"), 0))
+        part = "other"
+        for g, ids in groups.items():
+            if idx in ids:
+                part = g
+                break
+        report_layers.append(
+            {
+                "id": idx,
+                "name": str(layer.get("nm", "")),
+                "part": part,
+                "label": labels.get(idx, ""),
+                "amp_px": round(px, 4),
+                "amp_py": round(py, 4),
+                "amp_sx": round(sx, 4),
+                "amp_sy": round(sy, 4),
+                "amp_r": round(rr, 4),
+                "amp_o": round(oo, 4),
+                "parent": layer.get("parent"),
+            }
+        )
+    by_part: Dict[str, dict] = {}
+    for row in report_layers:
+        p = row["part"]
+        by_part.setdefault(
+            p,
+            {
+                "count": 0,
+                "avg_amp_px": 0.0,
+                "avg_amp_py": 0.0,
+                "avg_amp_sx": 0.0,
+                "avg_amp_sy": 0.0,
+                "avg_amp_r": 0.0,
+            },
+        )
+        by_part[p]["count"] += 1
+        by_part[p]["avg_amp_px"] += row["amp_px"]
+        by_part[p]["avg_amp_py"] += row["amp_py"]
+        by_part[p]["avg_amp_sx"] += row["amp_sx"]
+        by_part[p]["avg_amp_sy"] += row["amp_sy"]
+        by_part[p]["avg_amp_r"] += row["amp_r"]
+    for p, item in by_part.items():
+        c = max(1, item["count"])
+        item["avg_amp_px"] = round(item["avg_amp_px"] / c, 4)
+        item["avg_amp_py"] = round(item["avg_amp_py"] / c, 4)
+        item["avg_amp_sx"] = round(item["avg_amp_sx"] / c, 4)
+        item["avg_amp_sy"] = round(item["avg_amp_sy"] / c, 4)
+        item["avg_amp_r"] = round(item["avg_amp_r"] / c, 4)
+    return {
+        "source": str(BASE_SOURCE_PATH.relative_to(ROOT)),
+        "drop_layer_ids": sorted(drop_ids),
+        "part_groups": groups,
+        "summary_by_part": by_part,
+        "layers": report_layers,
+    }
+
+
+def _first_vec(prop, default):
+    if isinstance(prop, dict):
+        if prop.get("a") == 0:
+            k = prop.get("k")
+            if isinstance(k, list):
+                return k
+            if isinstance(k, (int, float)):
+                return [k]
+        if prop.get("a") == 1:
+            k = prop.get("k")
+            if isinstance(k, list) and k:
+                first = k[0]
+                if isinstance(first, dict):
+                    s = first.get("s")
+                    if isinstance(s, list):
+                        return s
+                    if isinstance(s, (int, float)):
+                        return [s]
+                if isinstance(first, list):
+                    return first
+    if isinstance(prop, list):
+        return prop
+    if isinstance(prop, (int, float)):
+        return [prop]
+    return default
+
+
+def _apply_parent_to_pos(pos: List[float], pp: List[float], pa: List[float], ps: List[float]) -> List[float]:
+    x = pp[0] + (pos[0] - pa[0]) * (ps[0] / 100.0)
+    y = pp[1] + (pos[1] - pa[1]) * (ps[1] / 100.0)
+    z = pos[2] if len(pos) > 2 else 0.0
+    return [x, y, z]
+
+
+def _rebake_layer_with_parent(layer: dict, parent_layer: dict) -> None:
+    ks = layer.get("ks")
+    pks = parent_layer.get("ks", {})
+    if not isinstance(ks, dict) or not isinstance(pks, dict):
+        return
+
+    pp = _first_vec(pks.get("p"), [0.0, 0.0, 0.0])
+    pa = _first_vec(pks.get("a"), [0.0, 0.0, 0.0])
+    ps = _first_vec(pks.get("s"), [100.0, 100.0, 100.0])
+    if len(pp) < 2:
+        pp = [0.0, 0.0, 0.0]
+    if len(pa) < 2:
+        pa = [0.0, 0.0, 0.0]
+    if len(ps) < 2:
+        ps = [100.0, 100.0, 100.0]
+
+    child_p = ks.get("p")
+    if isinstance(child_p, dict) and child_p.get("a") == 1 and isinstance(child_p.get("k"), list):
+        new_k = []
+        for key in child_p["k"]:
+            if isinstance(key, dict):
+                s = key.get("s")
+                if isinstance(s, list) and len(s) >= 2:
+                    key = dict(key)
+                    key["s"] = _apply_parent_to_pos(s, pp, pa, ps)
+                new_k.append(key)
+        child_p["k"] = new_k
+    else:
+        cp = _first_vec(child_p, [0.0, 0.0, 0.0])
+        if len(cp) < 2:
+            cp = [0.0, 0.0, 0.0]
+        ks["p"] = {"a": 0, "k": _apply_parent_to_pos(cp, pp, pa, ps)}
+
+    cs = _first_vec(ks.get("s"), [100.0, 100.0, 100.0])
+    if len(cs) < 2:
+        cs = [100.0, 100.0, 100.0]
+    ks["s"] = {"a": 0, "k": [cs[0] * (ps[0] / 100.0), cs[1] * (ps[1] / 100.0), 100.0]}
+
+
+def strip_environment_layers(base_payload: dict) -> dict:
+    payload = copy.deepcopy(base_payload)
+    layers = payload.get("layers", [])
+    if not isinstance(layers, list):
+        return payload
+
+    by_ind = {layer.get("ind"): layer for layer in layers if isinstance(layer, dict)}
+    drop_keywords = (
+        "koltuk",   # chair
+        "fiskos",   # side table
+        "kolçak",   # armrest
+        "kolã§ak",  # armrest (encoding variant)
+        "saat",     # watch/extra prop
+    )
+    drop_ids_from_map, groups, _ = _load_anatomy_data()
+
+    # Collect layer IDs explicitly assigned to non-environment part groups.
+    keep_ids_from_map: set = set()
+    for grp, ids in groups.items():
+        if grp != "environment":
+            keep_ids_from_map.update(ids)
+
+    removed_ids = set()
+    for layer in layers:
+        idx = int(layer.get("ind", -1))
+        # Never drop layers explicitly assigned to a character part group.
+        if idx in keep_ids_from_map:
+            continue
+        name = str(layer.get("nm", "")).lower()
+        if any(k in name for k in drop_keywords):
+            removed_ids.add(layer.get("ind"))
+        if idx in drop_ids_from_map:
+            removed_ids.add(layer.get("ind"))
+
+    cleaned = []
+    for layer in layers:
+        idx = layer.get("ind")
+        if idx in removed_ids:
+            continue
+
+        layer_copy = copy.deepcopy(layer)
+        parent_id = layer_copy.get("parent")
+        guard = 0
+        while parent_id in removed_ids and guard < 8:
+            parent_layer = by_ind.get(parent_id)
+            if not isinstance(parent_layer, dict):
+                break
+            _rebake_layer_with_parent(layer_copy, parent_layer)
+            parent_id = parent_layer.get("parent")
+            guard += 1
+
+        if parent_id in removed_ids:
+            layer_copy.pop("parent", None)
+        elif parent_id is None:
+            layer_copy.pop("parent", None)
+        else:
+            layer_copy["parent"] = parent_id
+
+        cleaned.append(layer_copy)
+
+    payload["layers"] = cleaned
+    return payload
+
+
+def isolate_part_layers(base_payload: dict, keep_ids: set) -> dict:
+    payload = copy.deepcopy(base_payload)
+    layers = payload.get("layers", [])
+    if not isinstance(layers, list):
+        return payload
+
+    by_ind = {layer.get("ind"): layer for layer in layers if isinstance(layer, dict)}
+    by_pos = {idx: layer for idx, layer in enumerate(layers) if isinstance(layer, dict)}
+    keep_with_parents = set(int(x) for x in keep_ids if isinstance(x, int))
+
+    # Pull in Lottie track-matte dependencies to avoid isolated-part artifacts.
+    for layer in layers:
+        if not isinstance(layer, dict):
+            continue
+        idx = layer.get("ind")
+        if not isinstance(idx, int):
+            continue
+        if idx in keep_with_parents:
+            tp = layer.get("tp")
+            if isinstance(tp, int):
+                keep_with_parents.add(tp)
+            if isinstance(layer.get("tt"), int) and not isinstance(layer.get("tp"), int):
+                # AE/Lottie often uses adjacent layer as matte source.
+                # Skip when tp (track parent) explicitly identifies the matte source.
+                for pos, candidate in by_pos.items():
+                    if candidate is layer and (pos - 1) in by_pos:
+                        prev_idx = by_pos[pos - 1].get("ind")
+                        if isinstance(prev_idx, int):
+                            keep_with_parents.add(prev_idx)
+                        break
+
+    # Also keep layers that reference selected layers via matte target.
+    for layer in layers:
+        if not isinstance(layer, dict):
+            continue
+        idx = layer.get("ind")
+        tp = layer.get("tp")
+        if isinstance(idx, int) and isinstance(tp, int) and tp in keep_with_parents:
+            keep_with_parents.add(idx)
+
+    for idx in list(keep_with_parents):
+        current = by_ind.get(idx)
+        guard = 0
+        while isinstance(current, dict) and current.get("parent") is not None and guard < 20:
+            parent = current.get("parent")
+            if isinstance(parent, int):
+                keep_with_parents.add(parent)
+            current = by_ind.get(parent)
+            guard += 1
+
+    cleaned = []
+    for layer in layers:
+        layer_copy = copy.deepcopy(layer)
+        idx = layer_copy.get("ind")
+        if not isinstance(idx, int):
+            continue
+        if idx not in keep_with_parents:
+            ks = layer_copy.get("ks")
+            if not isinstance(ks, dict):
+                ks = {}
+                layer_copy["ks"] = ks
+            ks["o"] = {"a": 0, "k": 0}
+            layer_copy["hd"] = True
+        cleaned.append(layer_copy)
+
+    payload["layers"] = cleaned
+    return payload
+
+
+def _freeze_shape_animations(shapes):
+    """Recursively freeze animated properties inside shape groups to first-frame values."""
+    if not isinstance(shapes, list):
+        return
+    for shape in shapes:
+        if not isinstance(shape, dict):
+            continue
+        # Recurse into group items
+        if shape.get("ty") == "gr":
+            _freeze_shape_animations(shape.get("it", []))
+        # Freeze any animated property dict
+        for key in list(shape.keys()):
+            val = shape[key]
+            if isinstance(val, dict) and val.get("a") == 1 and isinstance(val.get("k"), list):
+                first_kf = val["k"][0] if val["k"] else {}
+                first_val = first_kf.get("s") if isinstance(first_kf, dict) else None
+                if first_val is not None:
+                    if isinstance(first_val, list) and len(first_val) == 1:
+                        shape[key] = {"a": 0, "k": first_val[0]}
+                    else:
+                        shape[key] = {"a": 0, "k": first_val}
+
+
+def adapt_base_character(base_payload: dict, state: str, width: int, height: int, fps: int, op: int) -> dict:
+    payload = strip_environment_layers(base_payload)
+    _, groups, _ = _load_anatomy_data()
+
+    # Keep original w/h so all layer coordinates stay valid.
+    # The Android LottieAnimationView handles display scaling.
+    orig_w = int(payload.get("w", width) or width)
+    orig_h = int(payload.get("h", height) or height)
+
+    payload["fr"] = fps
+    payload["ip"] = 0
+    payload["op"] = op
+    payload["nm"] = f"avatar_{state}_from_base"
+
+    if state == "idle":
+        pulse = [99.0, 101.0, 99.0]
+        rot = [0.0, 0.0, 0.0]
+        bob = [0.0, -1.5, 0.0]
+    elif state == "listening":
+        pulse = [98.0, 103.0, 99.0, 98.0]
+        rot = [-0.5, 1.5, -0.5, -0.5]
+        bob = [0.0, -3.0, -1.0, 0.0]
+    elif state == "processing":
+        pulse = [100.0, 102.0, 100.0]
+        rot = [0.0, 6.0, 12.0]
+        bob = [0.0, 0.0, 0.0]
+    elif state == "speaking":
+        pulse = [98.0, 104.0, 99.0, 104.0, 98.0]
+        rot = [0.0, 1.0, -1.0, 1.0, 0.0]
+        bob = [0.0, -3.0, 0.0, -3.0, 0.0]
+    elif state == "error":
+        pulse = [102.0, 96.0, 96.0]
+        rot = [-8.0, 8.0, -4.0, 4.0, 0.0]
+        bob = [0.0, 1.0, 0.0]
+    else:  # flair
+        pulse = [86.0, 112.0, 102.0, 94.0]
+        rot = [0.0, 8.0, -6.0, 0.0]
+        bob = [0.0, -9.0, -4.0, 0.0]
+
+    roots = []
+    for layer in payload.get("layers", []):
+        parent = layer.get("parent")
+        if parent is None or parent == -1:
+            roots.append(layer)
+    motion_root_ids = set(groups.get("torso", [])) | set(groups.get("face", [])) | set(groups.get("hair", []))
+    if not motion_root_ids:
+        motion_root_ids = {int(l.get("ind")) for l in roots if isinstance(l.get("ind"), int)}
+
+    t_seq = [0]
+    if len(pulse) == 3:
+        t_seq = [0, op // 2, op]
+    elif len(pulse) == 4:
+        t_seq = [0, op // 3, (2 * op) // 3, op]
+    elif len(pulse) == 5:
+        t_seq = [0, op // 4, op // 2, (3 * op) // 4, op]
+
+    layer_stats: Dict[int, Dict[str, float]] = {}
+    for layer in payload.get("layers", []):
+        layer["_orig_ip"] = layer.get("ip", 0)
+        layer["ip"] = 0
+        layer["op"] = op
+        ks = layer.get("ks")
+        if not isinstance(ks, dict):
+            continue
+        layer_id = int(layer.get("ind", -1))
+
+        # Freeze animated transforms to their first-frame values for a clean
+        # state loop, but keep original coordinates (no rescaling).
+        base_p = _get_first_numeric(ks.get("p"), [orig_w / 2, orig_h / 2, 0.0])
+        if len(base_p) < 2:
+            base_p = [orig_w / 2, orig_h / 2, 0.0]
+        base_x = float(base_p[0])
+        base_y = float(base_p[1])
+        base_z = float(base_p[2]) if len(base_p) > 2 else 0.0
+        ks["p"] = {"a": 0, "k": [base_x, base_y, base_z]}
+
+        base_s = _get_first_numeric(ks.get("s"), [100.0, 100.0, 100.0])
+        if len(base_s) < 2:
+            base_s = [100.0, 100.0, 100.0]
+        base_sx = float(base_s[0])
+        base_sy = float(base_s[1])
+        ks["s"] = {"a": 0, "k": [base_sx, base_sy, 100.0]}
+        base_r = _get_first_numeric(ks.get("r"), [0.0])
+        base_r0 = float(base_r[0]) if isinstance(base_r, list) and base_r else 0.0
+        ks["r"] = {"a": 0, "k": base_r0}
+
+        # Freeze opacity to first-frame value so original keyframe
+        # animations (e.g. mouth open/close) don't play in state loops.
+        # Also hide layers that only appeared later in the original
+        # animation (ip > 0) — they are not part of the resting pose.
+        orig_ip = int(layer.get("_orig_ip", layer.get("ip", 0)))
+        base_o = _get_first_numeric(ks.get("o"), [100.0])
+        base_o0 = float(base_o[0]) if isinstance(base_o, list) and base_o else 100.0
+        if orig_ip > 0:
+            base_o0 = 0.0
+        ks["o"] = {"a": 0, "k": base_o0}
+
+        # Freeze shape-level animated transforms to first-frame values.
+        _freeze_shape_animations(layer.get("shapes", []))
+
+        # Hide eyelid layers in state animations: the original blink
+        # keyframes are gone, and rootless eyelids drift from breathing
+        # eye shapes causing visual artifacts.
+        eyelid_ids_set = set(groups.get("eyelid", []))
+        if layer_id in eyelid_ids_set:
+            ks["o"] = {"a": 0, "k": 0}
+
+        layer_stats[layer_id] = {
+            "x": base_x,
+            "y": base_y,
+            "z": base_z,
+            "sx": base_sx,
+            "sy": base_sy,
+            "r": base_r0,
+            "amp_px": 0.0,
+            "amp_py": 0.0,
+            "amp_sx": 0.0,
+            "amp_sy": 0.0,
+            "amp_r": 0.0,
+        }
+
+        if layer in roots and layer_id in motion_root_ids:
+            scale_seq = [[base_sx * (p / 100.0), base_sy * (p / 100.0), 100.0] for p in pulse]
+            _set_animated(ks, "s", [[t_seq[i], *scale_seq[i]] for i in range(len(scale_seq))])
+
+            rot_seq = [[base_r0 + r] for r in rot]
+            _set_animated(ks, "r", [[t_seq[min(i, len(t_seq) - 1)], *rot_seq[min(i, len(rot_seq) - 1)]] for i in range(len(rot_seq))])
+
+            bob_seq = [[base_x, base_y + bob[min(i, len(bob) - 1)], base_z] for i in range(len(rot_seq))]
+            _set_animated(ks, "p", [[t_seq[min(i, len(t_seq) - 1)], *bob_seq[min(i, len(bob_seq) - 1)]] for i in range(len(bob_seq))])
+
+    def apply_part_animation(layer_ids: List[int], kind: str, deltas: List[float], amount: float, min_amount: float = 0.5):
+        if not layer_ids:
+            return
+        seq = _fit_values(deltas, len(t_seq))
+        for layer in payload.get("layers", []):
+            layer_id = int(layer.get("ind", -1))
+            if layer_id not in layer_ids:
+                continue
+            ks = layer.get("ks")
+            stats = layer_stats.get(layer_id)
+            if not isinstance(ks, dict) or not stats:
+                continue
+            natural = {
+                "p_y": stats["amp_py"],
+                "p_x": stats["amp_px"],
+                "s_y": stats["amp_sy"],
+                "s_x": stats["amp_sx"],
+                "r": stats["amp_r"],
+            }.get(kind, 0.0)
+            mag = max(min_amount, natural * 0.35, amount)
+
+            if kind == "p_y":
+                base_vec = [stats["x"], stats["y"], stats["z"]]
+                animated = []
+                for i, d in enumerate(seq):
+                    animated.append([t_seq[i], base_vec[0], base_vec[1] + (d * mag), base_vec[2]])
+                _set_animated(ks, "p", animated)
+            elif kind == "p_x":
+                base_vec = [stats["x"], stats["y"], stats["z"]]
+                animated = []
+                for i, d in enumerate(seq):
+                    animated.append([t_seq[i], base_vec[0] + (d * mag), base_vec[1], base_vec[2]])
+                _set_animated(ks, "p", animated)
+            elif kind == "s_y":
+                base_vec = [stats["sx"], stats["sy"], 100.0]
+                animated = []
+                for i, d in enumerate(seq):
+                    animated.append([t_seq[i], base_vec[0], max(8.0, base_vec[1] + (d * mag)), 100.0])
+                _set_animated(ks, "s", animated)
+            elif kind == "s_x":
+                base_vec = [stats["sx"], stats["sy"], 100.0]
+                animated = []
+                for i, d in enumerate(seq):
+                    animated.append([t_seq[i], max(8.0, base_vec[0] + (d * mag)), base_vec[1], 100.0])
+                _set_animated(ks, "s", animated)
+            elif kind == "r":
+                animated = []
+                for i, d in enumerate(seq):
+                    animated.append([t_seq[i], stats["r"] + (d * mag)])
+                _set_animated(ks, "r", animated)
+
+    state_profile = {
+        "idle": {
+        },
+        "listening": {
+            "mouth_sy": ([0.0, 1.0, 0.3, 0.0], 2.0),
+            "eyelid_sy": ([0.0, -0.7, -0.4, 0.0], 1.5),
+            "brow_py": ([0.0, -1.2, -0.8, 0.0], 2.2),
+            "arm_r": ([0.0, 1.2, -0.8, 0.0], 2.0),
+            "eye_px": ([0.0, 0.7, -0.4, 0.0], 1.8),
+        },
+        "processing": {
+            "mouth_sy": ([0.0, 0.2, 0.0], 1.2),
+            "eyelid_sy": ([0.0, -0.2, 0.0], 0.8),
+            "brow_py": ([0.0, -0.6, 0.0], 1.4),
+            "arm_r": ([0.0, 1.6, 0.0], 2.2),
+            "eye_px": ([0.0, 0.9, 0.0], 1.8),
+        },
+        "speaking": {
+            "mouth_sy": ([0.0, 2.4, 0.8, 2.2, 0.0], 3.4),
+            "mouth_sx": ([0.0, -0.5, 0.0, -0.5, 0.0], 1.6),
+            "eyelid_sy": ([0.0, -0.4, 0.0, -0.4, 0.0], 1.2),
+            "brow_py": ([0.0, -0.7, 0.0, -0.6, 0.0], 1.6),
+            "arm_r": ([0.0, 1.0, -0.5, 0.8, 0.0], 1.8),
+            "eye_px": ([0.0, 0.25, 0.0, 0.2, 0.0], 1.2),
+        },
+        "error": {
+            "mouth_sy": ([0.0, -1.3, 0.0], 2.2),
+            "eyelid_sy": ([0.0, 1.4, 0.0], 2.0),
+            "brow_py": ([0.0, 1.5, 0.0], 2.3),
+            "arm_r": ([0.0, -2.0, 1.0, 0.0], 3.0),
+            "eye_px": ([0.0, -0.6, 0.0], 1.6),
+        },
+        "flair": {
+            "mouth_sy": ([0.0, 2.0, 1.0, 0.0], 3.0),
+            "eyelid_sy": ([0.0, -1.0, -0.4, 0.0], 1.8),
+            "brow_py": ([0.0, -1.8, -0.6, 0.0], 2.8),
+            "arm_r": ([0.0, 2.4, -1.2, 0.0], 3.2),
+            "eye_px": ([0.0, 0.8, -0.3, 0.0], 2.0),
+        },
+    }.get(state, {})
+
+    mouth_ids = groups.get("mouth", [])
+    eye_ids = groups.get("eye", []) + groups.get("pupil", [])
+    eyelid_ids = groups.get("eyelid", [])
+    brow_ids = groups.get("eyebrow", [])
+    arm_ids = groups.get("arm", [])
+
+    if "mouth_sy" in state_profile:
+        apply_part_animation(mouth_ids, "s_y", state_profile["mouth_sy"][0], state_profile["mouth_sy"][1], min_amount=1.0)
+    if "mouth_sx" in state_profile:
+        apply_part_animation(mouth_ids, "s_x", state_profile["mouth_sx"][0], state_profile["mouth_sx"][1], min_amount=0.8)
+    if "eyelid_sy" in state_profile:
+        apply_part_animation(eyelid_ids, "s_y", state_profile["eyelid_sy"][0], state_profile["eyelid_sy"][1], min_amount=0.8)
+    if "brow_py" in state_profile:
+        apply_part_animation(brow_ids, "p_y", state_profile["brow_py"][0], state_profile["brow_py"][1], min_amount=1.0)
+    if "arm_r" in state_profile:
+        apply_part_animation(arm_ids, "r", state_profile["arm_r"][0], state_profile["arm_r"][1], min_amount=1.2)
+    if "eye_px" in state_profile:
+        apply_part_animation(eye_ids, "p_x", state_profile["eye_px"][0], state_profile["eye_px"][1], min_amount=0.6)
+
+    # Clean up temporary fields.
+    for layer in payload.get("layers", []):
+        layer.pop("_orig_ip", None)
+
+    return payload
+
+
+def creature_lottie(width: int, height: int, fps: int, op: int, state: str, color_hex: str, accent_hex: str) -> dict:
+    cx = width // 2
+    cy = height // 2
+    body_size = [126, 146]
+    head_size = [112, 100]
+
+    if state == "listening":
+        scale_k = [_kf(0, [95, 95, 100]), _kf(op // 3, [106, 106, 100]), _kf((2 * op) // 3, [98, 98, 100]), _kf(op, [95, 95, 100])]
+        rot_k = [_kf(0, [-2]), _kf(op // 3, [3]), _kf((2 * op) // 3, [-1]), _kf(op, [-2])]
+    elif state == "processing":
+        scale_k = [_kf(0, [100, 100, 100]), _kf(op // 2, [101, 101, 100]), _kf(op, [100, 100, 100])]
+        rot_k = [_kf(0, [0]), _kf(op, [360])]
+    elif state == "speaking":
+        scale_k = [_kf(0, [100, 96, 100]), _kf(op // 4, [104, 109, 100]), _kf(op // 2, [100, 98, 100]), _kf((3 * op) // 4, [104, 109, 100]), _kf(op, [100, 96, 100])]
+        rot_k = [_kf(0, [0]), _kf(op, [0])]
+    elif state == "error":
+        scale_k = [_kf(0, [102, 102, 100]), _kf(op // 2, [96, 96, 100]), _kf(op, [96, 96, 100])]
+        rot_k = [_kf(0, [-10]), _kf(op // 5, [10]), _kf((2 * op) // 5, [-8]), _kf((3 * op) // 5, [8]), _kf((4 * op) // 5, [-4]), _kf(op, [0])]
+    elif state == "flair":
+        scale_k = [_kf(0, [84, 84, 100]), _kf(op // 4, [112, 112, 100]), _kf(op // 2, [104, 104, 100]), _kf(op, [95, 95, 100])]
+        rot_k = [_kf(0, [0]), _kf(op // 2, [12]), _kf(op, [0])]
+    else:
+        scale_k = [_kf(0, [92, 92, 100]), _kf(op // 2, [101, 101, 100]), _kf(op, [92, 92, 100])]
+        rot_k = [_kf(0, [0]), _kf(op, [0])]
+
+    mouth_h = 10 if state in ("idle", "processing") else 18
+    if state == "speaking":
+        mouth_h = 28
+
+    return {
+        "v": "5.9.6",
+        "fr": fps,
+        "ip": 0,
+        "op": op,
+        "w": width,
+        "h": height,
+        "nm": f"avatar_{state}",
+        "ddd": 0,
+        "assets": [],
+        "layers": [
+            {
+                "ddd": 0,
+                "ind": 1,
+                "ty": 4,
+                "nm": "Creature",
+                "sr": 1,
+                "ks": {
+                    "o": {"a": 0, "k": 100},
+                    "r": {"a": 1, "k": rot_k},
+                    "p": {"a": 0, "k": [cx, cy + 16, 0]},
+                    "a": {"a": 0, "k": [0, 0, 0]},
+                    "s": {"a": 1, "k": scale_k},
+                },
+                "ao": 0,
+                "shapes": [
+                    {"ty": "rc", "p": {"a": 0, "k": [0, 18]}, "s": {"a": 0, "k": body_size}, "r": {"a": 0, "k": 30}, "nm": "BodyRect"},
+                    {"ty": "fl", "c": {"a": 0, "k": hex_to_rgba_arr(color_hex)}, "o": {"a": 0, "k": 100}, "r": 1, "nm": "BodyFill"},
+                    {"ty": "rc", "p": {"a": 0, "k": [0, -42]}, "s": {"a": 0, "k": head_size}, "r": {"a": 0, "k": 50}, "nm": "Head"},
+                    {"ty": "fl", "c": {"a": 0, "k": hex_to_rgba_arr(accent_hex)}, "o": {"a": 0, "k": 100}, "r": 1, "nm": "HeadFill"},
+                    {"ty": "el", "p": {"a": 0, "k": [-28, -94]}, "s": {"a": 0, "k": [14, 18]}, "nm": "HornL"},
+                    {"ty": "fl", "c": {"a": 0, "k": hex_to_rgba_arr(color_hex)}, "o": {"a": 0, "k": 100}, "r": 1, "nm": "HornLFill"},
+                    {"ty": "el", "p": {"a": 0, "k": [28, -94]}, "s": {"a": 0, "k": [14, 18]}, "nm": "HornR"},
+                    {"ty": "fl", "c": {"a": 0, "k": hex_to_rgba_arr(color_hex)}, "o": {"a": 0, "k": 100}, "r": 1, "nm": "HornRFill"},
+                    {"ty": "el", "p": {"a": 0, "k": [-22, -46]}, "s": {"a": 0, "k": [12, 16]}, "nm": "EyeLeft"},
+                    {"ty": "fl", "c": {"a": 0, "k": [0.12, 0.14, 0.18, 1]}, "o": {"a": 0, "k": 100}, "r": 1, "nm": "EyeLeftFill"},
+                    {"ty": "el", "p": {"a": 0, "k": [22, -46]}, "s": {"a": 0, "k": [12, 16]}, "nm": "EyeRight"},
+                    {"ty": "fl", "c": {"a": 0, "k": [0.12, 0.14, 0.18, 1]}, "o": {"a": 0, "k": 100}, "r": 1, "nm": "EyeRightFill"},
+                    {"ty": "rc", "p": {"a": 0, "k": [0, -18]}, "s": {"a": 0, "k": [36, mouth_h]}, "r": {"a": 0, "k": mouth_h / 2}, "nm": "Mouth"},
+                    {"ty": "fl", "c": {"a": 0, "k": [0.20, 0.22, 0.28, 1]}, "o": {"a": 0, "k": 100}, "r": 1, "nm": "MouthFill"},
+                    {"ty": "rc", "p": {"a": 0, "k": [-66, 20]}, "s": {"a": 0, "k": [20, 70]}, "r": {"a": 0, "k": 10}, "nm": "ArmL"},
+                    {"ty": "fl", "c": {"a": 0, "k": hex_to_rgba_arr(color_hex)}, "o": {"a": 0, "k": 100}, "r": 1, "nm": "ArmLFill"},
+                    {"ty": "rc", "p": {"a": 0, "k": [66, 20]}, "s": {"a": 0, "k": [20, 70]}, "r": {"a": 0, "k": 10}, "nm": "ArmR"},
+                    {"ty": "fl", "c": {"a": 0, "k": hex_to_rgba_arr(color_hex)}, "o": {"a": 0, "k": 100}, "r": 1, "nm": "ArmRFill"},
+                    {"ty": "tr", "p": {"a": 0, "k": [0, 0]}, "a": {"a": 0, "k": [0, 0]}, "s": {"a": 0, "k": [100, 100]}, "r": {"a": 0, "k": 0}, "o": {"a": 0, "k": 100}, "sk": {"a": 0, "k": 0}, "sa": {"a": 0, "k": 0}, "nm": "Transform"},
+                ],
+                "ip": 0,
+                "op": op,
+                "st": 0,
+                "bm": 0,
+            }
+        ],
+    }
+
+
+def count_layers(payload: dict) -> int:
+    return len(payload.get("layers", []))
+
+
+def count_keyframes(node) -> int:
+    if isinstance(node, dict):
+        total = 0
+        if node.get("a") == 1 and isinstance(node.get("k"), list):
+            total += len(node["k"])
+        for value in node.values():
+            total += count_keyframes(value)
+        return total
+    if isinstance(node, list):
+        return sum(count_keyframes(x) for x in node)
+    return 0
+
+
+def dominant_color_hex(payload: dict) -> str:
+    for layer in payload.get("layers", []):
+        for shape in layer.get("shapes", []):
+            if shape.get("ty") == "fl":
+                color = shape.get("c", {}).get("k")
+                if isinstance(color, list) and len(color) >= 3:
+                    r = max(0, min(255, int(color[0] * 255)))
+                    g = max(0, min(255, int(color[1] * 255)))
+                    b = max(0, min(255, int(color[2] * 255)))
+                    return f"#{r:02X}{g:02X}{b:02X}"
+    return "#3394F2"
+
+
+def secondary_color_hex(payload: dict) -> str:
+    colors = []
+    for layer in payload.get("layers", []):
+        for shape in layer.get("shapes", []):
+            if shape.get("ty") == "fl":
+                color = shape.get("c", {}).get("k")
+                if isinstance(color, list) and len(color) >= 3:
+                    r = max(0, min(255, int(color[0] * 255)))
+                    g = max(0, min(255, int(color[1] * 255)))
+                    b = max(0, min(255, int(color[2] * 255)))
+                    colors.append(f"#{r:02X}{g:02X}{b:02X}")
+    if len(colors) >= 2:
+        return colors[1]
+    return "#EAF2FF"
+
+
+def normalize_candidate(candidate: LottieJsonCandidate, spec: StyleSpec) -> LottieJsonCandidate:
+    payload = candidate.payload
+    # Base-character candidates already have correct coordinates and timing
+    # from adapt_base_character; only override w/h for other providers.
+    if candidate.provider != "seed_template_base":
+        payload["w"] = spec.width
+        payload["h"] = spec.height
+        payload["fr"] = spec.fps
+        payload["ip"] = 0
+
+        target_op = int((spec.durations_ms[candidate.state] / 1000.0) * spec.fps)
+        payload["op"] = target_op
+
+        for layer in payload.get("layers", []):
+            layer["ip"] = 0
+            layer["op"] = target_op
+
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    candidate.raw_bytes = raw
+    return candidate
+
+
+def validate_candidate(candidate: LottieJsonCandidate, config: dict, spec: StyleSpec) -> LottieJsonCandidate:
+    issues: List[str] = []
+    payload = candidate.payload
+
+    for required in ("v", "fr", "ip", "op", "w", "h", "layers"):
+        if required not in payload:
+            issues.append(f"missing:{required}")
+
+    if candidate.provider != "seed_template_base":
+        if int(payload.get("w", 0)) != spec.width or int(payload.get("h", 0)) != spec.height:
+            issues.append("dimension_mismatch")
+
+    max_size = int(config["quality"]["max_bytes"])
+    if len(candidate.raw_bytes) > max_size:
+        issues.append(f"oversize:{len(candidate.raw_bytes)}>{max_size}")
+
+    layers = count_layers(payload)
+    max_layers = int(config["quality"]["max_layers"])
+    if layers > max_layers:
+        issues.append(f"too_many_layers:{layers}>{max_layers}")
+
+    kf = count_keyframes(payload)
+    max_kf = int(config["quality"]["max_keyframes"])
+    if kf > max_kf:
+        issues.append(f"too_many_keyframes:{kf}>{max_kf}")
+
+    duration_ms = int((int(payload.get("op", 0)) - int(payload.get("ip", 0))) / max(1, int(payload.get("fr", 1))) * 1000)
+    min_d = int(config["quality"]["min_duration_ms"])
+    max_d = int(config["quality"]["max_duration_ms"])
+    if duration_ms < min_d or duration_ms > max_d:
+        issues.append(f"duration_out_of_range:{duration_ms}")
+
+    shape_count = 0
+    for layer in payload.get("layers", []):
+        shape_count += len(layer.get("shapes", []))
+    if shape_count < int(config["quality"].get("min_shapes", 8)):
+        issues.append("low_shape_complexity")
+
+    if count_keyframes(payload) < int(config["quality"].get("min_keyframes", 8)):
+        issues.append("low_motion_complexity")
+
+    complexity = min(1.0, (shape_count / 20.0) + (count_keyframes(payload) / 100.0))
+    issue_penalty = len(issues) * 0.2
+    candidate.score = round(max(0.0, complexity - issue_penalty), 4)
+    candidate.issues = issues
+    return candidate
+
+
+def continuity_score(a: LottieJsonCandidate, b: LottieJsonCandidate) -> float:
+    c1 = dominant_color_hex(a.payload)
+    c2 = dominant_color_hex(b.payload)
+
+    def rgb(hex_color: str) -> Tuple[int, int, int]:
+        h = hex_color.lstrip("#")
+        return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+    r1, g1, b1 = rgb(c1)
+    r2, g2, b2 = rgb(c2)
+    dist = math.sqrt((r1 - r2) ** 2 + (g1 - g2) ** 2 + (b1 - b2) ** 2)
+    color_score = max(0.0, 1.0 - (dist / 441.67))
+
+    w1, h1 = int(a.payload.get("w", 1)), int(a.payload.get("h", 1))
+    w2, h2 = int(b.payload.get("w", 1)), int(b.payload.get("h", 1))
+    size_score = 1.0 if (w1 == w2 and h1 == h2) else 0.5
+
+    return round((0.7 * color_score) + (0.3 * size_score), 4)
+
+
+def png_pack(tag: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+    return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", crc)
+
+
+def write_png(path: pathlib.Path, width: int, height: int, pixels_rgb: bytes) -> None:
+    raw = bytearray()
+    stride = width * 3
+    for y in range(height):
+        raw.append(0)
+        start = y * stride
+        raw.extend(pixels_rgb[start : start + stride])
+
+    png = bytearray(b"\x89PNG\r\n\x1a\n")
+    png.extend(png_pack(b"IHDR", struct.pack("!IIBBBBB", width, height, 8, 2, 0, 0, 0)))
+    png.extend(png_pack(b"IDAT", zlib.compress(bytes(raw), 9)))
+    png.extend(png_pack(b"IEND", b""))
+    path.write_bytes(bytes(png))
+
+
+def preview_strip(candidate: LottieJsonCandidate, output_path: pathlib.Path) -> None:
+    tile_w = 96
+    tile_h = 96
+    frames = 6
+    width = tile_w * frames
+    height = tile_h
+    state = candidate.state
+
+    def rgb(hex_color: str) -> Tuple[int, int, int]:
+        h = hex_color.lstrip("#")
+        return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+    body = rgb(dominant_color_hex(candidate.payload))
+    head = rgb(secondary_color_hex(candidate.payload))
+    eye = (26, 29, 35)
+    sparkle = (250, 252, 255)
+
+    pixels = bytearray([244] * (width * height * 3))
+
+    def set_px(x: int, y: int, c: Tuple[int, int, int]) -> None:
+        if 0 <= x < width and 0 <= y < height:
+            idx = (y * width + x) * 3
+            pixels[idx] = c[0]
+            pixels[idx + 1] = c[1]
+            pixels[idx + 2] = c[2]
+
+    def fill_ellipse(cx: float, cy: float, rx: float, ry: float, c: Tuple[int, int, int]) -> None:
+        if rx <= 0 or ry <= 0:
+            return
+        x0, x1 = max(0, int(cx - rx - 1)), min(width - 1, int(cx + rx + 1))
+        y0, y1 = max(0, int(cy - ry - 1)), min(height - 1, int(cy + ry + 1))
+        rx2 = rx * rx
+        ry2 = ry * ry
+        for yy in range(y0, y1 + 1):
+            dy = yy - cy
+            for xx in range(x0, x1 + 1):
+                dx = xx - cx
+                if (dx * dx) / rx2 + (dy * dy) / ry2 <= 1.0:
+                    set_px(xx, yy, c)
+
+    def fill_round_rect(cx: float, cy: float, rw: float, rh: float, rr: float, c: Tuple[int, int, int]) -> None:
+        x0 = int(cx - rw / 2)
+        x1 = int(cx + rw / 2)
+        y0 = int(cy - rh / 2)
+        y1 = int(cy + rh / 2)
+        rr = max(1.0, min(rr, rw / 2, rh / 2))
+        for yy in range(y0, y1 + 1):
+            for xx in range(x0, x1 + 1):
+                dx = 0.0
+                dy = 0.0
+                if xx < x0 + rr:
+                    dx = (x0 + rr) - xx
+                elif xx > x1 - rr:
+                    dx = xx - (x1 - rr)
+                if yy < y0 + rr:
+                    dy = (y0 + rr) - yy
+                elif yy > y1 - rr:
+                    dy = yy - (y1 - rr)
+                if dx == 0.0 and dy == 0.0 or (dx * dx + dy * dy) <= rr * rr:
+                    set_px(xx, yy, c)
+
+    for i in range(frames):
+        t = i / (frames - 1)
+        ox = i * tile_w
+        cx = ox + tile_w * 0.5
+        base = tile_h * 0.58
+        bob = 0.0
+        tilt = 0.0
+        eye_h = 5.0
+        mouth_h = 6.0
+
+        if state == "idle":
+            bob = math.sin(t * math.pi * 2.0) * 2.0
+        elif state == "listening":
+            bob = math.sin(t * math.pi * 4.0) * 3.0
+            tilt = math.sin(t * math.pi * 2.0) * 3.0
+        elif state == "processing":
+            tilt = t * 14.0
+        elif state == "speaking":
+            bob = math.sin(t * math.pi * 6.0) * 2.2
+            mouth_h = 8.0 + 9.0 * abs(math.sin(t * math.pi * 3.0))
+        elif state == "error":
+            tilt = math.sin(t * math.pi * 10.0) * 8.0
+            eye_h = 2.8
+        elif state == "flair":
+            bob = -4.0 * abs(math.sin(t * math.pi * 2.0))
+            tilt = math.sin(t * math.pi * 3.0) * 6.0
+
+        cy = base + bob
+        rad = math.radians(tilt)
+        cr = math.cos(rad)
+        sr = math.sin(rad)
+
+        def rot(px: float, py: float) -> Tuple[float, float]:
+            dx = px - cx
+            dy = py - cy
+            return cx + dx * cr - dy * sr, cy + dx * sr + dy * cr
+
+        bx, by = rot(cx, cy + 8)
+        fill_round_rect(bx, by, 44, 54, 12, body)
+
+        axl, ayl = rot(cx - 26, cy + 8)
+        axr, ayr = rot(cx + 26, cy + 8)
+        fill_round_rect(axl, ayl, 9, 30, 5, body)
+        fill_round_rect(axr, ayr, 9, 30, 5, body)
+
+        hx, hy = rot(cx, cy - 26)
+        fill_round_rect(hx, hy, 46, 38, 15, head)
+        hlx, hly = rot(cx - 13, cy - 47)
+        hrx, hry = rot(cx + 13, cy - 47)
+        fill_ellipse(hlx, hly, 4, 5, body)
+        fill_ellipse(hrx, hry, 4, 5, body)
+
+        ex1, ey1 = rot(cx - 9, cy - 30)
+        ex2, ey2 = rot(cx + 9, cy - 30)
+        fill_ellipse(ex1, ey1, 3.5, eye_h, eye)
+        fill_ellipse(ex2, ey2, 3.5, eye_h, eye)
+        fill_ellipse(ex1 - 1, ey1 - 2, 1.0, 1.0, sparkle)
+        fill_ellipse(ex2 - 1, ey2 - 2, 1.0, 1.0, sparkle)
+
+        mx, my = rot(cx, cy - 18)
+        fill_round_rect(mx, my, 15, mouth_h, 4, eye)
+
+    write_png(output_path, width, height, bytes(pixels))
+
+
+def save_candidate(candidate: LottieJsonCandidate, out_path: pathlib.Path) -> None:
+    out_path.write_bytes(candidate.raw_bytes)
+
+
+def write_state_review_html(chosen: Dict[str, LottieJsonCandidate], destination_dir: pathlib.Path) -> None:
+    cards: List[str] = []
+    files_by_state: Dict[str, str] = {}
+    for state in chosen.keys():
+        canonical = f"avatar_{state}_{'loop' if state not in ('error', 'flair') else 'once'}.json"
+        source_rel = pathlib.Path(os.path.relpath(destination_dir / canonical, REVIEW_HTML_PATH.parent))
+        files_by_state[state] = source_rel.as_posix()
+        cards.append(
+            f"""
+<section class="card">
+  <div class="title">{state.upper()}</div>
+  <div class="anim" id="anim-{state}"></div>
+  <div class="meta">{source_rel.as_posix()}</div>
+  <div class="status" id="status-{state}"></div>
+</section>
+"""
+        )
+
+    html = f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Avatar State Review</title>
+  <style>
+    :root {{
+      --bg: #0f1218;
+      --panel: #171b24;
+      --ink: #e9eef7;
+      --muted: #8ea0ba;
+      --ring: #2d3648;
+    }}
+    body {{
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: radial-gradient(1200px 800px at 20% -20%, #1b2434, var(--bg));
+      color: var(--ink);
+    }}
+    .wrap {{
+      max-width: 1200px;
+      margin: 24px auto;
+      padding: 0 16px 30px;
+    }}
+    .header {{
+      margin-bottom: 14px;
+      color: var(--muted);
+    }}
+    .toolbar {{
+      display: flex;
+      gap: 8px;
+      margin: 8px 0 14px;
+      flex-wrap: wrap;
+    }}
+    .btn {{
+      border: 1px solid var(--ring);
+      color: var(--ink);
+      background: #202736;
+      border-radius: 8px;
+      padding: 6px 10px;
+      cursor: pointer;
+    }}
+    .grid {{
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 14px;
+    }}
+    .card {{
+      background: var(--panel);
+      border: 1px solid var(--ring);
+      border-radius: 14px;
+      padding: 12px;
+    }}
+    .title {{
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      margin-bottom: 10px;
+    }}
+    .anim {{
+      width: 220px;
+      height: 220px;
+      margin: 0 auto 10px;
+      background: rgba(255,255,255,0.03);
+      border-radius: 12px;
+      overflow: hidden;
+    }}
+    .meta {{
+      margin-top: 8px;
+      font-size: 12px;
+      color: var(--muted);
+      word-break: break-all;
+    }}
+    .status {{
+      margin-top: 6px;
+      font-size: 11px;
+      color: #b7c4d8;
+      min-height: 14px;
+    }}
+  </style>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/bodymovin/5.12.2/lottie.min.js"></script>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      Avatar staging review. This page loads the exact staged JSON files.
+      Serve this folder over HTTP (not file://) for reliable loading:
+      <code>cd /Users/netanelgilad/projects/voice-control && python3 -m http.server 8011</code>
+      then open <code>http://localhost:8011/tools/avatar_pipeline_out/state_review.html</code>.
+    </div>
+    <div class="toolbar">
+      <button class="btn" id="btn-svg">Renderer: SVG</button>
+      <button class="btn" id="btn-canvas">Renderer: Canvas</button>
+      <button class="btn" id="btn-play">Play/Pause</button>
+      <button class="btn" id="btn-reload">Reload</button>
+    </div>
+    <div class="grid">
+      {''.join(cards)}
+    </div>
+  </div>
+  <script>
+    const FILES = {json.dumps(files_by_state)};
+  </script>
+  <script>
+    const STATES = Object.keys(FILES);
+    const instances = [];
+    let renderer = 'svg';
+    let paused = false;
+
+    function setStatus(state, msg) {{
+      const s = document.getElementById(`status-${{state}}`);
+      if (s) s.innerText = msg;
+    }}
+
+    function clearInstances() {{
+      while (instances.length) {{
+        try {{
+          const anim = instances.pop();
+          anim.destroy();
+        }} catch (e) {{}}
+      }}
+    }}
+
+    function loadAll() {{
+      clearInstances();
+      if (window.lottie && window.lottie.setQuality) window.lottie.setQuality('high');
+      for (const state of STATES) {{
+        const el = document.getElementById(`anim-${{state}}`);
+        if (!el || !window.lottie) continue;
+        try {{
+          el.innerHTML = '';
+          const anim = lottie.loadAnimation({{
+            container: el,
+            renderer,
+            loop: true,
+            autoplay: !paused,
+            path: FILES[state],
+            rendererSettings: {{
+              preserveAspectRatio: 'xMidYMid meet',
+              clearCanvas: true,
+              progressiveLoad: true,
+              hideOnTransparent: true
+            }}
+          }});
+          anim.setSubframe(false);
+          anim.addEventListener('DOMLoaded', () => setStatus(state, `ok (${{renderer}})`));
+          anim.addEventListener('data_failed', () => setStatus(state, 'data_failed'));
+          anim.addEventListener('error', () => setStatus(state, 'error'));
+          anim.addEventListener('loaded_images', () => setStatus(state, `loaded (${{renderer}})`));
+          instances.push(anim);
+        }} catch (e) {{
+          el.innerText = 'Animation parse failed';
+          setStatus(state, 'parse failed');
+        }}
+      }}
+    }}
+
+    document.getElementById('btn-svg')?.addEventListener('click', () => {{
+      renderer = 'svg';
+      loadAll();
+    }});
+    document.getElementById('btn-canvas')?.addEventListener('click', () => {{
+      renderer = 'canvas';
+      loadAll();
+    }});
+    document.getElementById('btn-play')?.addEventListener('click', () => {{
+      paused = !paused;
+      for (const a of instances) {{
+        try {{
+          if (paused) a.pause(); else a.play();
+        }} catch (e) {{}}
+      }}
+    }});
+    document.getElementById('btn-reload')?.addEventListener('click', () => loadAll());
+
+    loadAll();
+  </script>
+</body>
+</html>
+"""
+    REVIEW_HTML_PATH.write_text(html, encoding="utf-8")
+
+
+def run_build_validation() -> Tuple[bool, str]:
+    cmd = ["./gradlew", "assembleDebug"]
+    proc = subprocess.run(
+        cmd,
+        cwd=ROOT / "android-app",
+        capture_output=True,
+        text=True,
+    )
+    output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    ok = proc.returncode == 0
+    return ok, output[-3000:]
+
+
+def provider_stack(config: dict) -> List[AvatarAssetProvider]:
+    env = os.environ
+    providers: List[AvatarAssetProvider] = []
+
+    order = list(config.get("provider_order", []))
+    for name in order:
+        if name == "lottiefiles":
+            providers.append(
+                LottieFilesProvider(
+                    endpoint=env.get("AVATAR_PIPELINE_LOTTIEFILES_URL"),
+                    token=env.get("AVATAR_PIPELINE_LOTTIEFILES_TOKEN"),
+                )
+            )
+        elif name == "creattie":
+            providers.append(
+                CreattieProvider(
+                    endpoint=env.get("AVATAR_PIPELINE_CREATTIE_URL"),
+                    token=env.get("AVATAR_PIPELINE_CREATTIE_TOKEN"),
+                )
+            )
+        elif name == "model_future":
+            providers.append(ModelBasedFutureProvider())
+
+    providers.append(SeedTemplateProvider())
+    return providers
+
+
+def generate_pipeline(config_path: pathlib.Path, stage_only: bool = False, no_build: bool = False) -> int:
+    config = parse_simple_yaml(config_path)
+    spec = load_style_spec(config)
+    prompts = dict(config["state_prompts"])
+    attempts = int(config["quality"]["max_attempts_per_state"])
+
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    if BASE_SOURCE_PATH.exists():
+        try:
+            base_payload = json.loads(BASE_SOURCE_PATH.read_text(encoding="utf-8"))
+            motion_report = build_motion_report(base_payload)
+            MOTION_REPORT_PATH.write_text(json.dumps(motion_report, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+
+    providers = provider_stack(config)
+    chosen: Dict[str, LottieJsonCandidate] = {}
+    state_report: Dict[str, dict] = {}
+
+    for state, prompt in prompts.items():
+        best: Optional[LottieJsonCandidate] = None
+        tries = 0
+        attempts_log: List[dict] = []
+
+        while tries < attempts and best is None:
+            tries += 1
+            for provider in providers:
+                candidate = provider.generate(state, prompt, spec)
+                if candidate is None:
+                    attempts_log.append({"attempt": tries, "provider": provider.name, "status": "no_output"})
+                    continue
+
+                candidate = normalize_candidate(candidate, spec)
+                candidate = validate_candidate(candidate, config, spec)
+                attempts_log.append(
+                    {
+                        "attempt": tries,
+                        "provider": provider.name,
+                        "status": "ok" if not candidate.issues else "rejected",
+                        "score": candidate.score,
+                        "issues": list(candidate.issues),
+                    }
+                )
+
+                if not candidate.issues:
+                    best = candidate
+                    break
+
+            if best is not None:
+                break
+
+        if best is None:
+            state_report[state] = {
+                "status": "failed",
+                "attempts": attempts_log,
+                "hint": "All providers failed quality gates. Check API credentials/endpoints or relax thresholds.",
+            }
+            continue
+
+        chosen[state] = best
+        preview_strip(best, PREVIEW_DIR / f"{state}.png")
+        state_report[state] = {
+            "status": "selected",
+            "provider": best.provider,
+            "score": best.score,
+            "issues": best.issues,
+            "attempts": attempts_log,
+        }
+
+    required_states = list(prompts.keys())
+    missing = [s for s in required_states if s not in chosen]
+    if missing:
+        report = {
+            "status": "failed",
+            "missing_states": missing,
+            "states": state_report,
+            "generated_at": int(time.time()),
+        }
+        REPORT_PATH.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(json.dumps(report, indent=2))
+        return 2
+
+    transitions = config.get("continuity_pairs", [])
+    continuity_results = []
+    min_cont = float(config["quality"]["min_continuity_score"])
+    continuity_ok = True
+    for pair in transitions:
+        a, b = pair.split(":", 1)
+        score = continuity_score(chosen[a], chosen[b])
+        continuity_results.append({"pair": pair, "score": score})
+        if score < min_cont:
+            continuity_ok = False
+
+    if not continuity_ok:
+        report = {
+            "status": "failed",
+            "reason": "continuity_below_threshold",
+            "continuity": continuity_results,
+            "states": state_report,
+            "generated_at": int(time.time()),
+        }
+        REPORT_PATH.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(json.dumps(report, indent=2))
+        return 3
+
+    destination_dir = STAGING_DIR if stage_only else ASSET_DIR
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    mapping = {}
+    for state, candidate in chosen.items():
+        file_name = f"avatar_{state}_{candidate.provider}.json"
+        save_candidate(candidate, destination_dir / file_name)
+        canonical = f"avatar_{state}_{'loop' if state not in ('error', 'flair') else 'once'}.json"
+        shutil.copy2(destination_dir / file_name, destination_dir / canonical)
+        mapping[state] = {
+            "canonical": canonical,
+            "source": file_name,
+            "provider": candidate.provider,
+            "score": candidate.score,
+        }
+
+    # Build visual-lab part files from the original extracted character source.
+    parts_mapping: Dict[str, str] = {}
+    layers_mapping: List[Dict[str, object]] = []
+    try:
+        if BASE_SOURCE_PATH.exists():
+            base_payload = json.loads(BASE_SOURCE_PATH.read_text(encoding="utf-8"))
+            stripped_base = strip_environment_layers(base_payload)
+            _, groups, _ = _load_anatomy_data()
+            part_order = [
+                "face", "mouth", "eye", "pupil", "eyelid", "eyebrow",
+                "cheek", "hair", "torso", "arm", "highlight"
+            ]
+            for part in part_order:
+                ids = groups.get(part, [])
+                if not ids:
+                    continue
+                part_payload = isolate_part_layers(stripped_base, set(int(x) for x in ids))
+                part_file = f"avatar_part_{part}_source.json"
+                save_candidate(
+                    LottieJsonCandidate(
+                        state=part,
+                        provider="part_source",
+                        payload=part_payload,
+                        raw_bytes=json.dumps(part_payload, separators=(",", ":")).encode("utf-8"),
+                    ),
+                    destination_dir / part_file,
+                )
+                parts_mapping[part] = part_file
+
+            char_only_file = "avatar_character_only_source.json"
+            save_candidate(
+                LottieJsonCandidate(
+                    state="character",
+                    provider="part_source",
+                    payload=stripped_base,
+                    raw_bytes=json.dumps(stripped_base, separators=(",", ":")).encode("utf-8"),
+                ),
+                destination_dir / char_only_file,
+            )
+            parts_mapping["character"] = char_only_file
+
+            # Mouth part should demonstrate talking behavior, not just static smile shape.
+            speaking = chosen.get("speaking")
+            mouth_ids = groups.get("mouth", [])
+            if speaking is not None and mouth_ids:
+                mouth_talk = isolate_part_layers(speaking.payload, set(int(x) for x in mouth_ids))
+                mouth_talk_file = "avatar_part_mouth_talk.json"
+                save_candidate(
+                    LottieJsonCandidate(
+                        state="mouth_talk",
+                        provider="part_source",
+                        payload=mouth_talk,
+                        raw_bytes=json.dumps(mouth_talk, separators=(",", ":")).encode("utf-8"),
+                    ),
+                    destination_dir / mouth_talk_file,
+                )
+                parts_mapping["mouth"] = mouth_talk_file
+
+            # Build per-layer isolate files for a visual layer-labeling workflow.
+            for layer in stripped_base.get("layers", []):
+                if not isinstance(layer, dict):
+                    continue
+                layer_id = layer.get("ind")
+                if not isinstance(layer_id, int):
+                    continue
+                layer_name = str(layer.get("nm", ""))
+                layer_file = f"avatar_layer_{layer_id}_source.json"
+                layer_payload = isolate_part_layers(stripped_base, {layer_id})
+                save_candidate(
+                    LottieJsonCandidate(
+                        state=f"layer_{layer_id}",
+                        provider="layer_source",
+                        payload=layer_payload,
+                        raw_bytes=json.dumps(layer_payload, separators=(",", ":")).encode("utf-8"),
+                    ),
+                    destination_dir / layer_file,
+                )
+                layers_mapping.append(
+                    {
+                        "id": layer_id,
+                        "name": layer_name,
+                        "file": layer_file,
+                    }
+                )
+
+            (destination_dir / PARTS_MANIFEST_NAME).write_text(
+                json.dumps(
+                    {
+                        "generated_at": int(time.time()),
+                        "parts": parts_mapping,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            (destination_dir / LAYERS_MANIFEST_NAME).write_text(
+                json.dumps(
+                    {
+                        "generated_at": int(time.time()),
+                        "layers": sorted(layers_mapping, key=lambda x: int(x["id"])),
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+    except Exception:
+        pass
+
+    manifest_path = STAGING_MANIFEST_PATH if stage_only else MANIFEST_PATH
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "style": spec.style_name,
+                "tier": spec.tier,
+                "generated_at": int(time.time()),
+                "assets": mapping,
+                "parts": parts_mapping,
+                "layers_manifest": LAYERS_MANIFEST_NAME if layers_mapping else None,
+                "continuity": continuity_results,
+                "mode": "staging" if stage_only else "integrated",
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    write_state_review_html(chosen, destination_dir)
+
+    if stage_only or no_build:
+        build_ok, build_log = True, "build skipped"
+    else:
+        build_ok, build_log = run_build_validation()
+
+    report = {
+        "status": "ok" if build_ok else "warning",
+        "mode": "staging" if stage_only else "integrated",
+        "build_ok": build_ok,
+        "states": state_report,
+        "continuity": continuity_results,
+        "manifest": str(manifest_path.relative_to(ROOT)),
+        "motion_report": str(MOTION_REPORT_PATH.relative_to(ROOT)) if MOTION_REPORT_PATH.exists() else None,
+        "review_html": str(REVIEW_HTML_PATH.relative_to(ROOT)),
+        "assets_dir": str(destination_dir.relative_to(ROOT)),
+        "preview_dir": str(PREVIEW_DIR.relative_to(ROOT)),
+        "build_log_tail": build_log,
+        "generated_at": int(time.time()),
+    }
+    REPORT_PATH.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(json.dumps(report, indent=2))
+    return 0 if (build_ok or stage_only or no_build) else 4
+
+
+def promote_pipeline(no_build: bool = False) -> int:
+    if not STAGING_MANIFEST_PATH.exists():
+        print(f"missing_staging_manifest:{STAGING_MANIFEST_PATH}")
+        return 2
+
+    payload = json.loads(STAGING_MANIFEST_PATH.read_text(encoding="utf-8"))
+    assets = payload.get("assets", {})
+    if not isinstance(assets, dict) or not assets:
+        print("invalid_staging_manifest:assets")
+        return 2
+
+    ASSET_DIR.mkdir(parents=True, exist_ok=True)
+    copied = []
+    for state, info in assets.items():
+        if not isinstance(info, dict):
+            continue
+        for key in ("source", "canonical"):
+            filename = info.get(key)
+            if not isinstance(filename, str):
+                continue
+            src = STAGING_DIR / filename
+            dst = ASSET_DIR / filename
+            if not src.exists():
+                print(f"missing_staging_asset:{src}")
+                return 2
+            shutil.copy2(src, dst)
+            copied.append(str(dst.relative_to(ROOT)))
+
+    payload["mode"] = "integrated"
+    payload["promoted_at"] = int(time.time())
+    MANIFEST_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    if no_build:
+        build_ok, build_log = True, "build skipped"
+    else:
+        build_ok, build_log = run_build_validation()
+
+    report = {
+        "status": "ok" if build_ok else "warning",
+        "action": "promote",
+        "build_ok": build_ok,
+        "copied_files": copied,
+        "manifest": str(MANIFEST_PATH.relative_to(ROOT)),
+        "build_log_tail": build_log,
+        "generated_at": int(time.time()),
+    }
+    REPORT_PATH.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(json.dumps(report, indent=2))
+    return 0 if build_ok or no_build else 4
+
+
+def validate_only(config_path: pathlib.Path, use_stage: bool = False) -> int:
+    config = parse_simple_yaml(config_path)
+    spec = load_style_spec(config)
+    states = config["state_prompts"].keys()
+    asset_dir = STAGING_DIR if use_stage else ASSET_DIR
+    failures = []
+    for state in states:
+        suffix = "loop" if state not in ("error", "flair") else "once"
+        file_path = asset_dir / f"avatar_{state}_{suffix}.json"
+        if not file_path.exists():
+            failures.append(f"missing:{file_path.name}")
+            continue
+        try:
+            payload = json.loads(file_path.read_text(encoding="utf-8"))
+            cand = LottieJsonCandidate(state=state, provider="current", payload=payload, raw_bytes=file_path.read_bytes())
+            cand = validate_candidate(cand, config, spec)
+            if cand.issues:
+                failures.append(f"{file_path.name}:{','.join(cand.issues)}")
+        except json.JSONDecodeError:
+            failures.append(f"invalid_json:{file_path.name}")
+
+    if failures:
+        print("validation_failed")
+        for failure in failures:
+            print(f" - {failure}")
+        return 2
+
+    print("validation_ok")
+    return 0
+
+
+def preview_only(config_path: pathlib.Path, use_stage: bool = False) -> int:
+    config = parse_simple_yaml(config_path)
+    states = config["state_prompts"].keys()
+    asset_dir = STAGING_DIR if use_stage else ASSET_DIR
+    PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    for state in states:
+        suffix = "loop" if state not in ("error", "flair") else "once"
+        file_path = asset_dir / f"avatar_{state}_{suffix}.json"
+        if not file_path.exists():
+            continue
+        payload = json.loads(file_path.read_text(encoding="utf-8"))
+        cand = LottieJsonCandidate(state=state, provider="preview", payload=payload, raw_bytes=file_path.read_bytes())
+        preview_strip(cand, PREVIEW_DIR / f"{state}.png")
+    print(f"preview_dir={PREVIEW_DIR}")
+    return 0
+
+
+def main(argv: List[str]) -> int:
+    parser = argparse.ArgumentParser(description="Avatar asset generation pipeline")
+    parser.add_argument("command", choices=["generate", "promote", "validate", "preview"])
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
+    parser.add_argument("--stage-only", action="store_true", help="Generate into staging dir only")
+    parser.add_argument("--no-build", action="store_true", help="Skip Gradle build validation")
+    parser.add_argument("--stage", action="store_true", help="Use staging dir for validate/preview")
+    args = parser.parse_args(argv)
+
+    config_path = pathlib.Path(args.config).resolve()
+    if args.command == "generate":
+        return generate_pipeline(config_path, stage_only=args.stage_only, no_build=args.no_build)
+    if args.command == "promote":
+        return promote_pipeline(no_build=args.no_build)
+    if args.command == "validate":
+        return validate_only(config_path, use_stage=args.stage)
+    if args.command == "preview":
+        return preview_only(config_path, use_stage=args.stage)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

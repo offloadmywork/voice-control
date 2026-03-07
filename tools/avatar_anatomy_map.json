@@ -1,0 +1,88 @@
+{
+  "version": 2,
+  "source": "android-app/app/src/main/assets/avatar_source_base.json",
+  "drop_layer_ids": [
+    4,
+    12,
+    22,
+    25
+  ],
+  "part_groups": {
+    "face": [
+      18
+    ],
+    "mouth": [
+      1,
+      2,
+      3
+    ],
+    "eye": [
+      13,
+      14,
+      15,
+      16
+    ],
+    "pupil": [
+      7,
+      8
+    ],
+    "eyelid": [
+      5,
+      6
+    ],
+    "eyebrow": [
+      9,
+      10
+    ],
+    "cheek": [
+      17
+    ],
+    "hair": [
+      19
+    ],
+    "torso": [
+      23
+    ],
+    "arm": [
+      20,
+      21,
+      24
+    ],
+    "highlight": [
+      11
+    ],
+    "environment": [
+      4,
+      12,
+      22,
+      25
+    ]
+  },
+  "labels_by_layer_id": {
+    "1": "open mouth with lips teeth and interior",
+    "2": "open mouth teeth and interior",
+    "3": "closed mouth",
+    "4": "environment",
+    "5": "eyelid",
+    "6": "eyelid",
+    "7": "right pupil of the chracter",
+    "8": "left pupil of the chracgter",
+    "9": "right eyebrow of the character",
+    "10": "left eyebrow of the character",
+    "11": "highlight",
+    "12": "mini table connected to chair",
+    "13": "right white background of the eye",
+    "14": "eye",
+    "15": "left white background of the eye",
+    "16": "eye",
+    "17": "cheeks",
+    "18": "face background, just color kind of thing",
+    "19": "hair",
+    "20": "left arm of the character",
+    "21": "left shoulder of the chracter",
+    "22": "left hand rest of the chair",
+    "23": "torso",
+    "24": "right arm of the character",
+    "25": "blue chair without the left hand rest"
+  }
+}

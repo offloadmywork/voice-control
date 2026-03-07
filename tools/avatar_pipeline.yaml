@@ -1,0 +1,44 @@
+style:
+  name: cartoon_creature
+  tier: tier2_head_torso
+  width: 220
+  height: 220
+  fps: 60
+  palette:
+    primary: "#2D7DFF"
+    accent: "#EAF2FF"
+    listening: "#2EC866"
+    processing: "#FFC145"
+    speaking: "#B56CFF"
+    error: "#F24C4C"
+    flair: "#FF7AB8"
+  durations_ms:
+    idle: 1800
+    listening: 1400
+    processing: 1400
+    speaking: 1400
+    error: 900
+    flair: 900
+
+provider_order: ["lottiefiles", "creattie", "model_future"]
+
+state_prompts:
+  idle: "Tier-2 cartoon creature avatar, head+torso, calm breathing, friendly eyes, subtle idle loop, clean modern style."
+  listening: "Tier-2 cartoon creature avatar, attentive listening motion, slight tilt and pulse, expressive eyes, seamless loop."
+  processing: "Tier-2 cartoon creature avatar, thinking animation with controlled rotation and focus expression, seamless loop."
+  speaking: "Tier-2 cartoon creature avatar, talking motion with mouth and body rhythm, friendly expressive speaking loop."
+  error: "Tier-2 cartoon creature avatar, brief error reaction, shake and recover, one-shot."
+  flair: "Tier-2 cartoon creature avatar, playful celebratory micro-reaction, one-shot and recover."
+
+continuity_pairs: ["idle:listening", "processing:speaking", "error:idle"]
+
+quality:
+  max_attempts_per_state: 3
+  max_bytes: 500000
+  max_layers: 40
+  max_keyframes: 1200
+  min_keyframes: 4
+  min_shapes: 10
+  min_duration_ms: 800
+  max_duration_ms: 3000
+  min_continuity_score: 0.55

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Mic icon -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,24c-5.5,0 -10,4.5 -10,10v20c0,5.5 4.5,10 10,10s10,-4.5 10,-10v-20c0,-5.5 -4.5,-10 -10,-10z"/>
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M70,54c0,8.8 -7.2,16 -16,16s-16,-7.2 -16,-16h-4c0,10.3 7.8,18.8 18,19.9v10.1h4v-10.1c10.2,-1.1 18,-9.6 18,-19.9h-4z"/>
+</vector>
